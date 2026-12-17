@@ -78,9 +78,12 @@ void testRoundTrip() {
             CHECK(std::abs(mi.qrX - (1920 - 27 * m)) <= 4 && std::abs(mi.qrY - (1080 - 27 * m)) <= 4 &&
                   std::abs(mi.qrSize - 21 * m) <= 4,
                   "qr box ~= nominal code rect");
+            CHECK(std::abs(mi.qrW - 21 * m) <= 4 && std::abs(mi.qrH - 21 * m) <= 4,
+                  "qr w/h ~= 21m");
             // 输入图即源帧时, 反推视频区域应大致为整帧
             int vx, vy, vw, vh;
-            CHECK(vt::videoRectFromMarker(mi.qrX, mi.qrY, mi.qrSize, 1920, 1080, vx, vy, vw, vh),
+            CHECK(vt::videoRectFromMarker(mi.qrX, mi.qrY, mi.qrW, mi.qrH, 1920, 1080, vx, vy,
+                                          vw, vh),
                   "videoRectFromMarker ok");
             CHECK(std::abs(vx) <= 8 && std::abs(vy) <= 8 && std::abs(vw - 1920) <= 16 &&
                   std::abs(vh - 1080) <= 16,
@@ -185,7 +188,7 @@ void testLetterbox() {
     CHECK(mi.valid && mi.frameIndex == 4096, "letterbox frameIndex == 4096");
 
     int vx, vy, vw, vh;
-    CHECK(vt::videoRectFromMarker(mi.qrX, mi.qrY, mi.qrSize, 1280, 720, vx, vy, vw, vh),
+    CHECK(vt::videoRectFromMarker(mi.qrX, mi.qrY, mi.qrW, mi.qrH, 1280, 720, vx, vy, vw, vh),
           "videoRectFromMarker ok");
     char msg[160];
     std::snprintf(msg, sizeof(msg), "letterbox video rect (got %d,%d %dx%d)", vx, vy, vw, vh);
@@ -222,6 +225,30 @@ void testRotated() {
     std::printf("test 7 (rotated) done\n");
 }
 
+// 测试 8: 非等比缩放 (H5 拉伸): 1280x720 烧码帧非等比缩到 1080x500 (kx=0.84, ky=0.69),
+// qrW/qrH 应按各自缩放比实测, videoRectFromMarker 反推出 (0,0 1080x500)
+void testAnamorphic() {
+    vt::Frame f = makeFrame(1280, 720, Content::Gradient, 17);
+    CHECK(vt::burnMarker(f, 555), "burn for anamorphic test");
+    vt::Frame g = vt::scaleFrame(f, 1080, 500);
+    CHECK(g.valid(), "scaleFrame ok");
+    vt::MarkerInfo mi;
+    CHECK(vt::decodeMarker(g, mi), "decode anamorphic returns true");
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "anamorphic frameIndex (got %d)", mi.frameIndex);
+    CHECK(mi.valid && mi.frameIndex == 555, msg);
+    // 源 1280 -> m=8, 码区 168px; kx=1080/1280=0.84, ky=500/720=0.69
+    std::snprintf(msg, sizeof(msg), "anamorphic qrW/qrH (got %d/%d)", mi.qrW, mi.qrH);
+    CHECK(std::abs(mi.qrW - 142) <= 3 && std::abs(mi.qrH - 117) <= 3, msg);
+    int vx, vy, vw, vh;
+    CHECK(vt::videoRectFromMarker(mi.qrX, mi.qrY, mi.qrW, mi.qrH, 1280, 720, vx, vy, vw, vh),
+          "videoRectFromMarker ok");
+    std::snprintf(msg, sizeof(msg), "anamorphic video rect (got %d,%d %dx%d)", vx, vy, vw, vh);
+    CHECK(std::abs(vx) <= 6 && std::abs(vy) <= 6 && std::abs(vw - 1080) <= 8 &&
+          std::abs(vh - 500) <= 8, msg);
+    std::printf("test 8 (anamorphic) done\n");
+}
+
 } // namespace
 
 int main() {
@@ -232,6 +259,7 @@ int main() {
     testCorrupted();
     testLetterbox();
     testRotated();
+    testAnamorphic();
     std::printf("----\npassed: %d, failed: %d\n", g_passCount, g_failCount);
     return g_failCount == 0 ? 0 : 1;
 }

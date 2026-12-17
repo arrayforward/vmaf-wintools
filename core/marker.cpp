@@ -40,19 +40,21 @@ void markerRect(int w, int h, int m, int& bx, int& by) {
 }
 
 // 由 QR 实测外接框 (输入图坐标, 已含偏移/倍率修正) 与源分辨率反推视频区域
-bool videoRectImpl(double qrX, double qrY, double qrSize, int srcW, int srcH, int& outX,
+// X/Y 方向分别计算缩放比, 支持非等比拉伸 (H5 容器改变画面比例的场景)
+bool videoRectImpl(double qrX, double qrY, double qrW, double qrH, int srcW, int srcH, int& outX,
                    int& outY, int& outW, int& outH) {
-    if (qrSize <= 0 || srcW <= 0 || srcH <= 0) return false;
+    if (qrW <= 0 || qrH <= 0 || srcW <= 0 || srcH <= 0) return false;
     const int m = moduleSize(srcW);
     // 码区 (不含静区) 名义矩形: 左上角 (srcW-27m, srcH-27m), 边长 21m
     const double nomSize = kQrModules * m;
     const double nomX = srcW - (kBlockModules - kQuietModules + kMarginModules) * m;
     const double nomY = srcH - (kBlockModules - kQuietModules + kMarginModules) * m;
-    const double k = qrSize / nomSize;
-    outX = static_cast<int>(qrX - k * nomX + 0.5);
-    outY = static_cast<int>(qrY - k * nomY + 0.5);
-    outW = static_cast<int>(k * srcW + 0.5);
-    outH = static_cast<int>(k * srcH + 0.5);
+    const double kx = qrW / nomSize;
+    const double ky = qrH / nomSize;
+    outX = static_cast<int>(qrX - kx * nomX + 0.5);
+    outY = static_cast<int>(qrY - ky * nomY + 0.5);
+    outW = static_cast<int>(kx * srcW + 0.5);
+    outH = static_cast<int>(ky * srcH + 0.5);
     return true;
 }
 
@@ -99,7 +101,9 @@ bool decodeWindow(const uint8_t* gray, int w, int h, int stride,
             }
             out.qrX = minX;
             out.qrY = minY;
-            out.qrSize = (maxX - minX + maxY - minY) / 2;
+            out.qrW = maxX - minX;
+            out.qrH = maxY - minY;
+            out.qrSize = (out.qrW + out.qrH) / 2;
             ok = true;
         }
     }
@@ -206,9 +210,9 @@ bool decodeMarkerRgb(const uint8_t* rgb, int w, int h, int stride, MarkerInfo& o
     return decodeGray(gray.data(), w, h, w, out);
 }
 
-bool videoRectFromMarker(double qrX, double qrY, double qrSize, int srcW, int srcH, int& outX,
-                         int& outY, int& outW, int& outH) {
-    return videoRectImpl(qrX, qrY, qrSize, srcW, srcH, outX, outY, outW, outH);
+bool videoRectFromMarker(double qrX, double qrY, double qrW, double qrH, int srcW, int srcH,
+                         int& outX, int& outY, int& outW, int& outH) {
+    return videoRectImpl(qrX, qrY, qrW, qrH, srcW, srcH, outX, outY, outW, outH);
 }
 
 } // namespace vt

@@ -29,7 +29,8 @@ bool scanVideo(VideoReader& reader, VideoScan& scan, std::atomic<bool>& stop,
             // 累加 QR 外接框, 扫描结束取均值 (降低单帧像素量化误差)
             scan.markerQrX += mi.qrX;
             scan.markerQrY += mi.qrY;
-            scan.markerQrSize += mi.qrSize;
+            scan.markerQrW += mi.qrW;
+            scan.markerQrH += mi.qrH;
             // 前若干帧投票旋转方向 (QR 应恒在角落, 远离中心即可靠)
             if (scan.markerCount <= 10) {
                 const bool right = mi.qrX + mi.qrSize / 2 >= f.width / 2;
@@ -45,7 +46,8 @@ bool scanVideo(VideoReader& reader, VideoScan& scan, std::atomic<bool>& stop,
     if (scan.markerCount > 0) {
         scan.markerQrX /= scan.markerCount;
         scan.markerQrY /= scan.markerCount;
-        scan.markerQrSize /= scan.markerCount;
+        scan.markerQrW /= scan.markerCount;
+        scan.markerQrH /= scan.markerCount;
         scan.rotation = static_cast<int>(std::max_element(rotVotes, rotVotes + 4) - rotVotes);
     }
     scan.totalFrames = static_cast<int64_t>(scan.markerIndex.size());
@@ -116,14 +118,14 @@ void applyRefAffineY(Frame& f, double a, double b) {
     }
 }
 
-// QR 标记框填充中性灰 (Y/U/V=128)。qx/qy/qs 为整帧坐标系下的 QR 外接框,
+// QR 标记框填充中性灰 (Y/U/V=128)。qx/qy/qw/qh 为整帧坐标系下的 QR 外接框,
 // c 为当前裁剪框, outW/outH 为输出(比较)分辨率; 外扩 8% 覆盖抗锯齿边。
-void fillMarkerRect(Frame& f, double qx, double qy, double qs,
+void fillMarkerRect(Frame& f, double qx, double qy, double qw, double qh,
                     const CropRect& c, int outW, int outH) {
-    if (!f.valid() || qs <= 0) return;
+    if (!f.valid() || qw <= 0 || qh <= 0) return;
     const double sx = static_cast<double>(outW) / c.w;
     const double sy = static_cast<double>(outH) / c.h;
-    double w = qs * sx * 1.08, h = qs * sy * 1.08;
+    double w = qw * sx * 1.08, h = qh * sy * 1.08;
     double x = (qx - c.x) * sx - w * 0.04, y = (qy - c.y) * sy - h * 0.04;
     int x0 = std::max(0, static_cast<int>(x)), y0 = std::max(0, static_cast<int>(y));
     int x1 = std::min(f.width, static_cast<int>(x + w + 1));
@@ -360,16 +362,17 @@ void Pipeline::run(const PipelineConfig& cfg, const PipelineCallbacks& cb) {
     CropRect dc = normalizeCrop(CropRect{0, 0, distW, distH}, distW, distH);
     // 目标 QR 框(转正后坐标系, 供标记区屏蔽用)
     double distQrX = scanDist.markerQrX, distQrY = scanDist.markerQrY,
-           distQrS = scanDist.markerQrSize;
+           distQrW = scanDist.markerQrW, distQrH = scanDist.markerQrH;
     {
         // 目标可能是缩放/信箱化的采集帧, 反推的目标分辨率取参考视频
         // 反推结果先按最近偶数取整 (normalizeCrop 的 &~1 只会向下取, 1px 反推误差
         // 落在奇数上会被放大成 2px 错位, VMAF 对错位的惩罚远大于缩放)
         const auto roundEven = [](int v) { return 2 * ((v + 1) / 2); };
         int vx, vy, vw, vh;
-        if (scanRef.markerQrSize > 0 &&
-            videoRectFromMarker(scanRef.markerQrX, scanRef.markerQrY, scanRef.markerQrSize,
-                                scanRef.width, scanRef.height, vx, vy, vw, vh)) {
+        if (scanRef.markerQrW > 0 &&
+            videoRectFromMarker(scanRef.markerQrX, scanRef.markerQrY, scanRef.markerQrW,
+                                scanRef.markerQrH, scanRef.width, scanRef.height, vx, vy, vw,
+                                vh)) {
             rc = normalizeCrop(CropRect{roundEven(vx), roundEven(vy), roundEven(vw),
                                         roundEven(vh)},
                                scanRef.width, scanRef.height);
@@ -377,8 +380,9 @@ void Pipeline::run(const PipelineConfig& cfg, const PipelineCallbacks& cb) {
                                 std::to_string(rc.h) + " @(" + std::to_string(rc.x) + "," +
                                 std::to_string(rc.y) + ")");
         }
-        if (scanDist.markerQrSize > 0) {
-            double qx = scanDist.markerQrX, qy = scanDist.markerQrY, qs = scanDist.markerQrSize;
+        if (scanDist.markerQrW > 0) {
+            double qx = scanDist.markerQrX, qy = scanDist.markerQrY, qw = scanDist.markerQrW,
+                   qh = scanDist.markerQrH;
             if (distFix != 0) {
                 // 扫描存的 QR 框是旋转前坐标系: 转正第一个映射帧后重新解码拿框
                 Frame f;
@@ -389,27 +393,39 @@ void Pipeline::run(const PipelineConfig& cfg, const PipelineCallbacks& cb) {
                     if (decodeMarker(f, mi) && mi.valid) {
                         qx = mi.qrX;
                         qy = mi.qrY;
-                        qs = mi.qrSize;
+                        qw = mi.qrW;
+                        qh = mi.qrH;
                     }
                 }
             }
             distQrX = qx;
             distQrY = qy;
-            distQrS = qs;
-            if (videoRectFromMarker(qx, qy, qs, scanRef.width, scanRef.height, vx, vy, vw, vh)) {
+            distQrW = qw;
+            distQrH = qh;
+            if (videoRectFromMarker(qx, qy, qw, qh, scanRef.width, scanRef.height, vx, vy, vw,
+                                    vh)) {
                 dc = normalizeCrop(CropRect{roundEven(vx), roundEven(vy), roundEven(vw),
                                             roundEven(vh)},
                                    distW, distH);
                 log(cb, "info", "自动裁剪(目标): 帧号标记反推视频区域 " + std::to_string(dc.w) +
                                     "x" + std::to_string(dc.h) + " @(" + std::to_string(dc.x) +
                                     "," + std::to_string(dc.y) + ")");
+                // 非等比缩放 (H5 拉伸) 提示: X/Y 方向缩放比差异 > 2%
+                const double kx = static_cast<double>(dc.w) / scanRef.width;
+                const double ky = static_cast<double>(dc.h) / scanRef.height;
+                if (ky > 0 && std::abs(kx - ky) / std::min(kx, ky) > 0.02) {
+                    char buf[128];
+                    snprintf(buf, sizeof(buf),
+                             "检测到非等比缩放: kx=%.4f, ky=%.4f (按各自方向缩放比对)", kx, ky);
+                    log(cb, "info", buf);
+                }
             }
         }
     }
     {
         // 黑边/充满细化: 用第一个映射帧的实际内容把近似裁剪框吸附到视频区边界
         Frame f;
-        if (scanRef.markerQrSize > 0 && firstRef >= 0 &&
+        if (scanRef.markerQrW > 0 && firstRef >= 0 &&
             readFrameAt(cfg.refPath, cfg.yuvRefSize, cfg.yuvFps, firstRef, f)) {
             const CropRect refined = normalizeCrop(refineCropByFrame(f, rc), scanRef.width,
                                                    scanRef.height);
@@ -420,7 +436,7 @@ void Pipeline::run(const PipelineConfig& cfg, const PipelineCallbacks& cb) {
                                     std::to_string(rc.y) + ")");
             }
         }
-        if (scanDist.markerQrSize > 0 && firstDist >= 0 &&
+        if (scanDist.markerQrW > 0 && firstDist >= 0 &&
             readFrameAt(cfg.distPath, cfg.yuvDistSize, cfg.yuvFps, firstDist, f)) {
             if (distFix != 0) f = rotateFrame(f, distFix); // 转正后再做边界吸附
             const CropRect refined =
@@ -455,7 +471,7 @@ void Pipeline::run(const PipelineConfig& cfg, const PipelineCallbacks& cb) {
         log(cb, "info", "比较分辨率: " + std::to_string(cmpW) + "x" + std::to_string(cmpH) +
                             " (取两端裁剪的较小者, 较大端降采样)");
 
-    if (cfg.maskMarker && (scanRef.markerQrSize > 0 || distQrS > 0))
+    if (cfg.maskMarker && (scanRef.markerQrW > 0 || distQrW > 0))
         log(cb, "info", "QR 标记区屏蔽: 两端标记框填充中性灰, 仅评内容区");
 
     // ---------- 初始化 VMAF ----------
@@ -565,11 +581,11 @@ void Pipeline::run(const PipelineConfig& cfg, const PipelineCallbacks& cb) {
             applyRefAffineY(rc2, cfg.refAffineA, cfg.refAffineB);
         // QR 标记区屏蔽: 两端填中性灰, 指标只评内容区
         if (cfg.maskMarker) {
-            if (scanRef.markerQrSize > 0)
-                fillMarkerRect(rc2, scanRef.markerQrX, scanRef.markerQrY,
-                               scanRef.markerQrSize, rc, cmpW, cmpH);
-            if (distQrS > 0)
-                fillMarkerRect(dc2, distQrX, distQrY, distQrS, dc, cmpW, cmpH);
+            if (scanRef.markerQrW > 0)
+                fillMarkerRect(rc2, scanRef.markerQrX, scanRef.markerQrY, scanRef.markerQrW,
+                               scanRef.markerQrH, rc, cmpW, cmpH);
+            if (distQrW > 0)
+                fillMarkerRect(dc2, distQrX, distQrY, distQrW, distQrH, dc, cmpW, cmpH);
         }
 
         // PSNR 与喂给 VMAF 的帧完全一致 (裁剪 + 统一比较分辨率之后)
